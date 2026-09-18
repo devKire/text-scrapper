@@ -200,21 +200,12 @@ class WebScraper:
         return any(spa_indicators) or has_little_text
     
     def detect_dynamic_content(self, html: str) -> bool:
-        """Detecta se a página requer renderização dinâmica."""
-        soup = BeautifulSoup(html, 'lxml')
-        
-        # Indicadores de conteúdo dinâmico
-        indicators = [
-            soup.find_all('script', src=True),
-            soup.find('div', id='root'),
-            soup.find('div', id='app'),
-            soup.find('div', {'data-react': True}),
-            soup.find_all(lambda tag: tag.get('ng-') is not None),
-            soup.find('div', id='__next'),
-            soup.find('div', id='__nuxt'),
-        ]
-        
-        return any(indicators)
+        """Detecta páginas que realmente dependem de JavaScript para o conteúdo principal.
+
+        Ter arquivos JavaScript na página não significa que o conteúdo seja dinâmico.
+        O comportamento antigo marcava praticamente qualquer site moderno como dinâmico.
+        """
+        return self._is_likely_spa(html)
     
     def extract_with_readability(self, html: str) -> Dict:
         """Extrai conteúdo usando readability-lxml."""
@@ -260,58 +251,177 @@ class WebScraper:
             self.logger.error(f"Erro na extração newspaper: {str(e)}")
             return None
     
-    def extract_text_fallback(self, html: str) -> str:
-        """Extração fallback mais agressiva."""
+    def _find_main_content(self, soup: BeautifulSoup):
+        """Localiza o container mais provável do conteúdo editorial.
+
+        Os seletores mais específicos vêm primeiro para evitar sidebar, navegação,
+        posts relacionados e outros blocos que costumam existir dentro de <main>.
+        """
+        selectors = [
+            '[itemprop="articleBody"]',
+            '.entry-content',
+            '.post-content',
+            '.td-post-content',
+            '.article-content',
+            '.single-post-content',
+            '.post-body',
+            '.article-body',
+            'article .content',
+            'article',
+            'main',
+        ]
+
+        for selector in selectors:
+            try:
+                for candidate in soup.select(selector):
+                    text = candidate.get_text(' ', strip=True)
+                    if len(text) >= 300:
+                        return candidate
+            except Exception:
+                continue
+
+        return soup.body or soup
+
+    def _element_text(self, element) -> str:
+        """Extrai texto de um elemento preservando espaços inline e <br>."""
+        import re
+
+        # Trabalhar em uma cópia HTML para não alterar a árvore original.
+        fragment = BeautifulSoup(str(element), 'lxml')
+        copied = fragment.find(element.name)
+        if copied is None:
+            return ''
+
+        # Um <li> pode conter outra lista. Remover a lista filha evita duplicação.
+        if element.name == 'li':
+            for nested_list in copied.find_all(['ul', 'ol']):
+                nested_list.decompose()
+
+        # Preservar quebras explícitas sem colar o texto antes/depois delas.
+        for br in copied.find_all('br'):
+            br.replace_with('|||TEXT_SCRAPER_BR|||')
+
+        text = copied.get_text(' ', strip=True)
+        text = re.sub(r'\s*\|\|\|TEXT_SCRAPER_BR\|\|\|\s*', '\n', text)
+        text = re.sub(r'[ \t]+', ' ', text)
+        text = re.sub(r' *\n *', '\n', text)
+        text = re.sub(r'\n{3,}', '\n\n', text)
+        return text.strip()
+
+    def extract_structured_content(self, html: str) -> Dict:
+        """Extrai o artigo em ordem de DOM, preservando títulos e parágrafos.
+
+        Em vez de buscar todos os headings, depois todos os parágrafos e depois
+        todas as listas, percorremos os elementos de bloco na sequência em que
+        aparecem na página.
+        """
+        if not html:
+            return {'text': '', 'blocks': [], 'headings': {}}
+
         soup = BeautifulSoup(html, 'lxml')
-        
-        # Remover elementos não desejados
-        unwanted_tags = ['script', 'style', 'nav', 'footer', 'header', 'aside', 
-                        'iframe', 'noscript', 'form', 'button', 'input', 'select']
-        
-        for tag in unwanted_tags:
-            for element in soup.find_all(tag):
-                element.decompose()
-        
-        # Tentar encontrar conteúdo principal
-        main_content = (
-            soup.find('main') or 
-            soup.find('article') or 
-            soup.find('div', class_=lambda x: x and ('content' in x.lower() or 'main' in x.lower())) or
-            soup.find('div', id=lambda x: x and ('content' in x.lower() or 'main' in x.lower())) or
-            soup.find('body')
-        )
-        
-        if main_content:
-            # Extrair texto de forma estruturada
-            text_parts = []
-            
-            # Extrair headings
-            for heading in main_content.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
-                text = heading.get_text(strip=True)
-                if text and len(text) > 3:
-                    text_parts.append(text)
-            
-            # Extrair parágrafos
-            for p in main_content.find_all('p'):
-                text = p.get_text(strip=True)
-                if text and len(text) > 10:
-                    text_parts.append(text)
-            
-            # Extrair itens de lista
-            for li in main_content.find_all('li'):
-                text = li.get_text(strip=True)
-                if text and len(text) > 5:
-                    text_parts.append(f"• {text}")
-            
-            # Se não encontrou muito, pega todo texto
-            if len(text_parts) < 3:
-                text = main_content.get_text(separator='\n', strip=True)
-                return text
-            
-            return '\n\n'.join(text_parts)
-        
+        main_content = self._find_main_content(soup)
+
+        # Clonar somente o container principal para podermos limpar sem afetar
+        # metadados, links e imagens extraídos da página original.
+        cleaned = BeautifulSoup(str(main_content), 'lxml')
+
+        # Elementos que nunca fazem parte do texto editorial.
+        for tag in cleaned.find_all([
+            'script', 'style', 'noscript', 'iframe', 'form', 'button', 'input',
+            'select', 'textarea', 'svg', 'canvas', 'nav', 'footer', 'aside'
+        ]):
+            tag.decompose()
+
+        # Ruídos comuns de WordPress/CMS. Como estamos dentro do container do
+        # artigo, estes seletores são usados apenas para blocos auxiliares.
+        noise_selectors = [
+            '.related-posts', '.related_posts', '.yarpp-related', '.jp-relatedposts',
+            '.post-navigation', '.navigation', '.nav-links', '.sharedaddy',
+            '.share', '.social-share', '.social-sharing', '.comments-area',
+            '#comments', '.author-box', '.author-info', '.advertisement',
+            '.adsbygoogle', '.adsense', '.sidebar', '.widget-area', '.entry-footer',
+            '.post-tags', '.tags-links', '.breadcrumbs', '.breadcrumb'
+        ]
+        for selector in noise_selectors:
+            try:
+                for node in cleaned.select(selector):
+                    node.decompose()
+            except Exception:
+                pass
+
+        block_tags = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'figcaption', 'pre']
+        blocks = []
+        headings = {f'h{i}': [] for i in range(1, 7)}
+
+        # Se um heading de ruído conhecido aparecer depois do conteúdo, paramos
+        # antes da seção de recomendações/sidebar.
+        stop_headings = {
+            'artigos relacionados', 'posts relacionados', 'related posts',
+            'posts recentes', 'recent posts'
+        }
+
+        previous_signature = None
+        for element in cleaned.find_all(block_tags):
+            # Evitar duplicidade em <li><p>...</p></li>.
+            if element.name == 'p' and element.find_parent('li') is not None:
+                continue
+
+            text_value = self._element_text(element)
+            if not text_value:
+                continue
+
+            normalized_heading = ' '.join(text_value.lower().split()).rstrip(':')
+            if element.name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+                if normalized_heading in stop_headings and len(blocks) >= 5:
+                    break
+
+                level = int(element.name[1])
+                block = {
+                    'type': 'heading',
+                    'level': level,
+                    'tag': element.name,
+                    'text': text_value,
+                }
+                headings[element.name].append(text_value)
+            elif element.name == 'li':
+                block = {'type': 'list_item', 'text': text_value}
+            elif element.name == 'pre':
+                block = {'type': 'pre', 'text': text_value}
+            elif element.name == 'figcaption':
+                block = {'type': 'caption', 'text': text_value}
+            else:
+                block = {'type': 'paragraph', 'text': text_value}
+
+            signature = (block.get('type'), block.get('level'), block['text'])
+            if signature == previous_signature:
+                continue
+
+            blocks.append(block)
+            previous_signature = signature
+
+        # Formato texto: cada bloco permanece separado, na ordem original.
+        text_parts = []
+        for block in blocks:
+            if block['type'] == 'list_item':
+                text_parts.append(f"• {block['text']}")
+            else:
+                text_parts.append(block['text'])
+
+        return {
+            'text': '\n\n'.join(text_parts).strip(),
+            'blocks': blocks,
+            'headings': {k: v for k, v in headings.items() if v},
+        }
+
+    def extract_text_fallback(self, html: str) -> str:
+        """Fallback estrutural que mantém a ordem original do documento."""
+        structured = self.extract_structured_content(html)
+        if structured.get('text'):
+            return structured['text']
+
+        soup = BeautifulSoup(html, 'lxml')
         return soup.get_text(separator='\n', strip=True)
-    
+
     def extract_metadata(self, soup: BeautifulSoup) -> Dict:
         """Extrai metadados da página."""
         metadata = {
@@ -436,13 +546,9 @@ class WebScraper:
             if html:
                 soup = BeautifulSoup(html, 'lxml')
         
-        # Extrair conteúdo principal
-        readability_data = self.extract_with_readability(html)
-        newspaper_data = self.extract_with_newspaper(url, html)
-        
         # Extrair metadados
         metadata = self.extract_metadata(soup)
-        
+
         # Compilar resultado
         result = {
             'url': url,
@@ -450,30 +556,36 @@ class WebScraper:
             'metadata': metadata,
             'content': {},
         }
-        
-        # Escolher melhor conteúdo
-        text_candidates = []
-        
-        if newspaper_data and newspaper_data.get('text'):
-            text_candidates.append(('newspaper3k', newspaper_data['text']))
-        
-        if readability_data and readability_data.get('text'):
-            text_candidates.append(('readability', readability_data['text']))
-        
-        # Fallback
-        fallback_text = self.extract_text_fallback(html)
-        if fallback_text:
-            text_candidates.append(('fallback', fallback_text))
-        
-        # Selecionar o texto mais longo (provavelmente mais completo)
-        if text_candidates:
-            best = max(text_candidates, key=lambda x: len(x[1]))
-            result['content']['text'] = self.clean_text(best[1])
-            result['content']['source'] = best[0]
-            self.logger.info(f"Fonte do conteúdo: {best[0]} ({len(best[1])} caracteres)")
+
+        # Estratégia principal: DOM estruturado em ordem real.
+        # Readability/newspaper ficam apenas como fallback; não escolhemos mais
+        # simplesmente o maior texto, pois isso costuma trazer sidebar e relacionados.
+        structured_data = self.extract_structured_content(html)
+
+        if structured_data.get('text'):
+            result['content']['text'] = self.clean_text(structured_data['text'])
+            result['content']['blocks'] = structured_data.get('blocks', [])
+            result['content']['source'] = 'structured_dom'
+            result['headings'] = structured_data.get('headings', {})
+            self.logger.info(
+                f"Fonte do conteúdo: structured_dom "
+                f"({len(result['content']['text'])} caracteres / "
+                f"{len(structured_data.get('blocks', []))} blocos)"
+            )
         else:
-            result['content']['text'] = "Nenhum conteúdo textual encontrado"
-            result['content']['source'] = 'none'
+            readability_data = self.extract_with_readability(html)
+            newspaper_data = self.extract_with_newspaper(url, html)
+
+            if readability_data and readability_data.get('text'):
+                result['content']['text'] = self.clean_text(readability_data['text'])
+                result['content']['source'] = 'readability'
+            elif newspaper_data and newspaper_data.get('text'):
+                result['content']['text'] = self.clean_text(newspaper_data['text'])
+                result['content']['source'] = 'newspaper3k'
+            else:
+                fallback_text = self.extract_text_fallback(html)
+                result['content']['text'] = self.clean_text(fallback_text) if fallback_text else "Nenhum conteúdo textual encontrado"
+                result['content']['source'] = 'fallback' if fallback_text else 'none'
         
         # Extrair elementos adicionais
         if extract_links:
@@ -484,8 +596,10 @@ class WebScraper:
             result['images'] = self.extract_images(soup, url)
             self.logger.info(f"Imagens extraídas: {len(result['images'])}")
         
-        # Extrair headings
-        result['headings'] = self.extract_headings(soup)
+        # Extrair headings da página apenas se a estratégia estruturada não
+        # tiver produzido headings do corpo do artigo.
+        if not result.get('headings'):
+            result['headings'] = self.extract_headings(soup)
         
         self.logger.success("✅ Scraping concluído com sucesso")
         return result
